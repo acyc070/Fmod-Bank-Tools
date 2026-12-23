@@ -3,6 +3,83 @@
 #include <fsbank_errors.h>
 #include "global_errors.h"
 
+namespace {
+
+quint32 getWavDurationMs(const QString &wavPath)
+{
+    QFile f(wavPath);
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+
+    QDataStream in(&f);
+    in.setByteOrder(QDataStream::LittleEndian);
+
+    char id[4];
+    quint32 size = 0;
+    if (in.readRawData(id, 4) != 4 || std::strncmp(id, "RIFF", 4) != 0) return 0;
+    in >> size;
+    if (in.readRawData(id, 4) != 4 || std::strncmp(id, "WAVE", 4) != 0) return 0;
+
+    quint32 byteRate = 0;
+    quint32 dataSize = 0;
+
+    while (!in.atEnd()) {
+        if (in.readRawData(id, 4) != 4) break;
+        in >> size;
+
+        if (std::strncmp(id, "fmt ", 4) == 0 && size >= 16) {
+            quint16 audioFormat = 0, numChannels = 0;
+            quint32 sampleRate = 0;
+            in >> audioFormat >> numChannels >> sampleRate >> byteRate;
+            if (size > 12) {
+                f.seek(f.pos() + (size - 12));
+            }
+        } else if (std::strncmp(id, "data", 4) == 0) {
+            dataSize = size;
+            break;
+        } else {
+            f.seek(f.pos() + size);
+        }
+
+        // RIFF chunks are 2-byte aligned
+        if (size % 2 != 0 && !in.atEnd()) {
+            f.seek(f.pos() + 1);
+        }
+    }
+
+    if (byteRate == 0) return 0;
+    return static_cast<quint32>((static_cast<quint64>(dataSize) * 1000ULL) / byteRate);
+}
+
+void patchEventDurations(QByteArray &bankHeader, quint32 oldMs, quint32 newMs)
+{
+    // Guard against short/round numbers (< 250ms) to avoid false-positive metadata collisions
+    if (oldMs < 250 || newMs <= oldMs) return;
+
+    // 1. Patch 32-bit unsigned integer millisecond values (FMOD Studio TIML / SNDI chunks)
+    QByteArray oldIntBytes(reinterpret_cast<const char*>(&oldMs), 4);
+    QByteArray newIntBytes(reinterpret_cast<const char*>(&newMs), 4);
+
+    int pos = 0x28;
+    while ((pos = bankHeader.indexOf(oldIntBytes, pos)) != -1) {
+        bankHeader.replace(pos, 4, newIntBytes);
+        pos += 4;
+    }
+
+    // 2. Patch 32-bit float second values (used in some FMOD Studio versions)
+    float oldSec = static_cast<float>(oldMs) / 1000.0f;
+    float newSec = static_cast<float>(newMs) / 1000.0f;
+    QByteArray oldFloatBytes(reinterpret_cast<const char*>(&oldSec), 4);
+    QByteArray newFloatBytes(reinterpret_cast<const char*>(&newSec), 4);
+
+    pos = 0x28;
+    while ((pos = bankHeader.indexOf(oldFloatBytes, pos)) != -1) {
+        bankHeader.replace(pos, 4, newFloatBytes);
+        pos += 4;
+    }
+}
+
+} // namespace
+
 RebuildWorker::RebuildWorker(QObject *parent) : QObject(parent) {}
 
 void RebuildWorker::rebuild_bank()
@@ -108,13 +185,11 @@ void RebuildWorker::rebuild_bank()
         }
 
         // ==========================================
-        // PREPARING SUBSOUND STRUCTURES (FIXED COMPILER ERROR)
+        // PREPARING SUBSOUND STRUCTURES
         // ==========================================
-        // Keeps the raw underlying QByteArrays alive in memory during the execution phase
         QVector<QByteArray> wavFilePathsBytes;
         wavFilePathsBytes.reserve(wavFiles.size());
 
-        // Stores standard modifiable lvalue pointer types to satisfy C-linkage parameter rules
         std::vector<char*> wavFilePointers(wavFiles.size());
 
         for (int j = 0; j < wavFiles.size(); ++j)
@@ -125,8 +200,6 @@ void RebuildWorker::rebuild_bank()
                  wavFiles[j]);
 
             wavFilePathsBytes.append(wavFilePath.toUtf8());
-
-            // Extract the persistent data array address safely without triggering rvalue compilation errors
             wavFilePointers[j] = const_cast<char*>(wavFilePathsBytes.last().constData());
 
             auto &subsound = subsounds.emplace_back();
@@ -166,7 +239,7 @@ void RebuildWorker::rebuild_bank()
         }
 
         // ==========================================
-        // BUILD FLAG SETTINGS & BUG FIXES
+        // BUILD FLAG SETTINGS
         // ==========================================
         FSBANK_FORMAT fsbankFormat = FSBANK_FORMAT_VORBIS;
 
@@ -238,7 +311,6 @@ ErrorChecks RebuildWorker::bankProgress(const QStringList wavList) {
     int index = 0;
 
     while (FSBank_FetchNextProgressItem(&progressItem) == FSBANK_OK && progressItem != nullptr) {
-        // Safely extract the sound name if the index is valid
         QString soundName = "Global";
         if (progressItem->subSoundIndex >= 0 && progressItem->subSoundIndex < wavList.size()) {
             soundName = wavList[progressItem->subSoundIndex];
@@ -264,9 +336,7 @@ ErrorChecks RebuildWorker::bankProgress(const QStringList wavList) {
         case FSBANK_STATE_FINISHED: {
             emit updateConsole(QString("[%1] Finished processing successfully.").arg(soundName));
 
-            // Safely calculate total completion percentage against the wav list
             if (wavList.size() > 0 && progressItem->subSoundIndex >= 0) {
-                // Adding 1 ensures progress hits 100% when the last index finishes
                 int totalPercent = 100 * (index + 1) / wavList.size();
                 emit progressUpdated(totalPercent);
                 index++;
@@ -275,7 +345,6 @@ ErrorChecks RebuildWorker::bankProgress(const QStringList wavList) {
         }
 
         case FSBANK_STATE_WARNING: {
-            // FMOD provides a specific struct cast for warnings via stateData
             if (progressItem->stateData) {
                 auto* warnData = static_cast<const FSBANK_STATEDATA_WARNING*>(progressItem->stateData);
                 emit updateConsole(QString("\nWarning on [%1]: %2 (Code: %3)")
@@ -287,17 +356,14 @@ ErrorChecks RebuildWorker::bankProgress(const QStringList wavList) {
         }
 
         case FSBANK_STATE_FAILED: {
-            // FMOD provides a specific struct cast for failures via stateData
             if (progressItem->stateData) {
                 auto* failData = static_cast<const FSBANK_STATEDATA_FAILED*>(progressItem->stateData);
-                // FIXED: Multi-arg syntax used here to resolve clazy warning
                 emit updateConsole(QString("\nError on [%1]: %2 (Code: %3)")
                                        .arg(soundName, failData->errorString, QString::number(failData->errorCode)));
             } else {
                 emit updateConsole(QString("\nError: %1 failed to build.").arg(soundName));
             }
             return ErrorChecks::WriteFailure;
-            break;
         }
 
         default:
@@ -308,7 +374,6 @@ ErrorChecks RebuildWorker::bankProgress(const QStringList wavList) {
         FSBank_ReleaseProgressItem(progressItem);
         progressItem = nullptr;
 
-        // Prevent thread starvation / high CPU lock
         QThread::msleep(10);
     }
     return ErrorChecks::Success;
@@ -325,7 +390,6 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
         return ErrorChecks::BankFileOpenError;
     }
 
-    // Set up binary stream parameters for FMOD .bank file specification
     QDataStream in(&file);
     in.setVersion(QDataStream::Qt_DefaultCompiledVersion);
     in.setByteOrder(QDataStream::LittleEndian);
@@ -345,7 +409,7 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
         return ErrorChecks::InvalidFEV;
     }
 
-    // Jump to offset 0x14 and extract structural architecture layout version version integer
+    // Jump to offset 0x14 and extract structural architecture layout version integer
     file.seek(0x14);
     quint32 version;
     in >> version;
@@ -383,11 +447,9 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
     QVector<quint32> sndh_fsbOffset, sndh_fsbSize, snd_location, snd_buffer;
     quint32 chunk_size, sndh_unknown = 0, fsbCount = 1, sndh_location = 0;
 
-    // Read the primary project header sizing envelope property information
     in >> chunk_size;
     file.seek(file.pos() + chunk_size);
 
-    // Initialise array memory vectors before stepping into loop structure operations
     sndh_fsbOffset.resize(1);
     sndh_fsbOffset[0] = 0;
 
@@ -397,13 +459,11 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
     snd_location.resize(1);
     snd_location[0] = 0;
 
-    // Walk sequentially through chunk descriptors until the primary audio target location matches
     while (snd_location[0] == 0 && file.pos() < file.size()) {
         quint32 chunk_type;
         in >> chunk_type;
         in >> chunk_size;
 
-        // Guard against corrupted binary structures or infinite file stream pointer failures
         if (chunk_type == 0xFFFFFFFF || chunk_size == 0xFFFFFFFF) {
             emit updateConsole(GlobalErrors::errorToString(ErrorChecks::InvalidChunk));
             return ErrorChecks::InvalidChunk;
@@ -413,16 +473,14 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
         {
         case 0x48444E53: /* "SNDH" - Sound Header containing sound block arrays */
         {
-            // Each sub-element index record occupies 8 bytes of structural boundary layout space
             fsbCount = (chunk_size - 4) / 8;
 
             sndh_fsbOffset.resize(fsbCount);
             sndh_fsbSize.resize(fsbCount);
 
             in >> sndh_unknown;
-            sndh_location = file.pos(); // Store address position to patch updated headers later
+            sndh_location = file.pos();
 
-            // Extract positional indices and sizing limits for all nested audio objects
             for (quint32 j = 0; j < fsbCount; j++)
             {
                 in >> sndh_fsbOffset[j];
@@ -440,14 +498,13 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
                 quint32 chunkTypeHash = 0;
                 in >> chunkTypeHash;
 
-                // Verify whether adjacent data items override expected padding structural layouts
                 switch(chunkTypeHash)
                 {
                 case 0x20444E53: /* "SND " */
                 case 0x48534148: /* "HASH" */
                     break;
                 default:
-                    chunk_size += 1; // Readjust stream alignment boundary offset metrics
+                    chunk_size += 1;
                     break;
                 }
             }
@@ -461,12 +518,13 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
             snd_buffer.resize(fsbCount);
             snd_buffer[0] = chunk_size - sndh_fsbSize[0];
 
-            // If processing multi-file compound banks, map out secondary offset tracks
             if (fsbCount > 1)
             {
                 for (quint32 j = 0; j < fsbCount - 1; j++)
                 {
                     snd_location[j + 1] = sndh_fsbOffset[j] + sndh_fsbSize[j];
+                    if (snd_location[j + 1] % 2 != 0)
+                        snd_location[j + 1] += 1; // RIFF 2-byte alignment
                     file.seek(snd_location[j + 1] + 4);
                     quint32 _chunk_size = 0;
                     in >> _chunk_size;
@@ -480,19 +538,66 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
         file.seek(file.pos() + chunk_size);
     }
 
-    // Verify structural data locations parsed correctly before generating binary outputs
     QString bankName = file.fileName();
-    if (sndh_fsbOffset[0] == 0 || sndh_fsbSize[0] == 0) { emit updateConsole(QString("%1%2")
-                               .arg(GlobalErrors::errorToString(ErrorChecks::RebSndhOffsetSizeError), bankName)); return ErrorChecks::RebSndhOffsetSizeError; }
-    if (sndh_location == 0) { emit updateConsole(QString("%1%2")
-                               .arg(GlobalErrors::errorToString(ErrorChecks::RebSndhLocationError), bankName)); return ErrorChecks::RebSndhLocationError; }
-    if (snd_location[0] == 0) { emit updateConsole(QString("%1%2")
-                               .arg(GlobalErrors::errorToString(ErrorChecks::RebSndLocationError), bankName)); return ErrorChecks::RebSndLocationError; }
+    if (sndh_fsbOffset[0] == 0 || sndh_fsbSize[0] == 0) {
+        emit updateConsole(QString("%1%2").arg(GlobalErrors::errorToString(ErrorChecks::RebSndhOffsetSizeError), bankName));
+        return ErrorChecks::RebSndhOffsetSizeError;
+    }
+    if (sndh_location == 0) {
+        emit updateConsole(QString("%1%2").arg(GlobalErrors::errorToString(ErrorChecks::RebSndhLocationError), bankName));
+        return ErrorChecks::RebSndhLocationError;
+    }
+    if (snd_location[0] == 0) {
+        emit updateConsole(QString("%1%2").arg(GlobalErrors::errorToString(ErrorChecks::RebSndLocationError), bankName));
+        return ErrorChecks::RebSndLocationError;
+    }
 
-    // Read the original un-modified initial bank header content up to the first FSB container block
+    // 1. Read everything BEFORE the first SND chunk
     file.seek(0);
-    QByteArray bankHeader = readBytes(in, sndh_fsbOffset[0]);
+    QByteArray bankHeader = readBytes(in, snd_location[0]);
+
+    // 2. Preserve any trailing chunks AFTER the last original FSB block (e.g., HASH chunk)
+    quint64 lastOriginalEnd = sndh_fsbOffset[fsbCount - 1] + sndh_fsbSize[fsbCount - 1];
+    if (lastOriginalEnd % 2 != 0 && lastOriginalEnd < static_cast<quint64>(file.size())) {
+        lastOriginalEnd += 1; // Account for original RIFF pad byte
+    }
+    QByteArray trailingData;
+    if (lastOriginalEnd < static_cast<quint64>(file.size())) {
+        file.seek(lastOriginalEnd);
+        trailingData = readBytes(in, file.size() - lastOriginalEnd);
+    }
     file.close();
+
+    // ==========================================
+    // AUTOMATIC TIMELINE DURATION PATCHING
+    // ==========================================
+    QSettings settings(QString("%1/config.ini").arg(QCoreApplication::applicationDirPath()), QSettings::IniFormat);
+    settings.beginGroup("Directorys");
+    QString wavDir = QString("%1/").arg(fileio::resolveFolderPath(settings.value("WavDir").toString()));
+    settings.endGroup();
+
+    QFileInfo bInfo(bankName);
+    QString baseBank = bInfo.completeBaseName();
+
+    for (quint32 i = 0; i < fsbCount; i++) {
+        QString subFolder = QString("%1%2[%3]/").arg(wavDir, baseBank, QString::number(i));
+        QString metaPath = QString("%1%2[%3].meta").arg(subFolder, baseBank, QString::number(i));
+        if (!QFileInfo::exists(metaPath)) continue;
+
+        QStringList metaLines = fileio::readTextFileToQStringList(metaPath);
+        for (const QString &line : metaLines) {
+            QStringList parts = line.split("|");
+            if (parts.size() != 2) continue;
+
+            quint32 oldMs = parts[1].toUInt();
+            quint32 newMs = getWavDurationMs(subFolder + parts[0]);
+            if (newMs > oldMs) {
+                emit updateConsole(QString("Extending event timeline for %1: %2 ms -> %3 ms")
+                                       .arg(parts[0], QString::number(oldMs), QString::number(newMs)));
+                patchEventDurations(bankHeader, oldMs, newMs);
+            }
+        }
+    }
 
     // ==========================================
     // TARGET FILE PREPARATION & SIZE MAPPING
@@ -505,42 +610,41 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
         return ErrorChecks::WriteFailure;
     }
 
-    // Write original unaltered layout preamble headers straight into the output bank package structure
-    bankoutFile.write(bankHeader, sndh_fsbOffset[0]);
+    bankoutFile.write(bankHeader);
 
-    QVector<quint32> fsbSizes;
-    fsbSizes.resize(fsbCount);
-    fsbSizes[0] = 0;
+    QVector<quint32> fsbSizes(fsbCount, 0);
+    QString baseNameNoExt = bankNameTmp;
+    baseNameNoExt.chop(5); // remove ".bank"
+    QString fsbFileName = QString("%1/fsb/%2").arg(QCoreApplication::applicationDirPath(), baseNameNoExt);
 
-    QString fsbFileName = QString("%1/fsb/%2").arg(QCoreApplication::applicationDirPath(), bankNameTmp.replace(".bank", ""));
-
-    // Verify the newly compiled FSB files exist on disk and record their new sizes
     for (quint32 i = 0; i < fsbCount; i++)
     {
         QString fsbFilePath = QString("%1[%2].fsb").arg(fsbFileName).arg(i);
-        QFileInfo fileInfo(fsbFilePath);
+        QFileInfo fsbInfo(fsbFilePath);
 
-        if (fileInfo.exists()) {
-            fsbSizes[i] = (quint32)fileInfo.size();
+        if (fsbInfo.exists()) {
+            fsbSizes[i] = static_cast<quint32>(fsbInfo.size());
         } else {
             emit updateConsole(QString("%1%2").arg(GlobalErrors::errorToString(ErrorChecks::RebNoFSBFound), fsbFilePath));
             return ErrorChecks::RebNoFSBFound;
         }
     }
 
-    // Calculate shifting structural offset metrics for compounds with multiple child FSB data blocks
-    if (fsbCount > 1)
+    // Recalculate exact SNDH offsets including 2-byte RIFF padding
+    quint32 currentOffset = snd_location[0];
+    for (quint32 i = 0; i < fsbCount; i++)
     {
-        for (quint32 i = 0; i < fsbCount - 1; i++)
-        {
-            sndh_fsbOffset[i + 1] = sndh_fsbOffset[i] + fsbSizes[i] + snd_buffer[i + 1] + 8;
+        sndh_fsbOffset[i] = currentOffset + 8 + snd_buffer[i];
+        quint32 chunkDataSize = snd_buffer[i] + fsbSizes[i];
+        currentOffset += 8 + chunkDataSize;
+        if (chunkDataSize % 2 != 0) {
+            currentOffset += 1; // RIFF even-byte alignment
         }
     }
 
     // ==========================================
     // HEADER INJECTION & AUDIO RE-ASSEMBLY
     // ==========================================
-    // Jump to the metadata table position and inject the new pointer maps and sizes
     bankoutFile.seek(sndh_location);
     for (quint32 i = 0; i < fsbCount; i++)
     {
@@ -549,9 +653,8 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
     }
 
     bankoutFile.flush();
-    bankoutFile.seek(snd_location[0]); // Relocate file pointer to the start of the audio segment data space
+    bankoutFile.seek(snd_location[0]);
 
-    // Stitch the freshly generated FSB container files directly into the target banking payload
     for (quint32 i = 0; i < fsbCount; i++)
     {
         QString fsbFilePath = QString("%1[%2].fsb").arg(fsbFileName, QString::number(i));
@@ -565,19 +668,15 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
         fsbIn.setVersion(QDataStream::Qt_DefaultCompiledVersion);
         fsbIn.setByteOrder(QDataStream::LittleEndian);
 
-        // Standardise target signature fields and map tracking parameters down to byte alignment rules
         bankoutFile.write("SND ");
         quint32 fsbTmpSize = fsbSizes[i] + snd_buffer[i];
         bankoutFile.write(reinterpret_cast<const char*>(&fsbTmpSize), 4);
 
-        // Zero-fill padding space blocks depending on technical header requirements
-        quint32 bufferSize = snd_buffer[i];
-        QByteArray buffer(bufferSize, '\0');
-
-        if (bufferSize != 0)
+        if (snd_buffer[i] != 0) {
+            QByteArray buffer(snd_buffer[i], '\0');
             bankoutFile.write(buffer);
+        }
 
-        // Stream raw binary blocks out of the independent file instances into the main container asset
         quint32 chunkCount = fileio::chunkAmount(fsbSizes[i]);
         std::vector _chunkSizes = fileio::chunkSizes(fsbSizes[i], chunkCount);
 
@@ -586,22 +685,31 @@ ErrorChecks RebuildWorker::bankRebuild(const QString bankFile, const QString bui
             bankoutFile.write(fsbBuffer);
         }
 
+        // Write 1-byte RIFF alignment pad if chunk size is odd
+        if (fsbTmpSize % 2 != 0) {
+            char pad = 0;
+            bankoutFile.write(&pad, 1);
+        }
+
         fsbInFile.close();
     }
 
-    // Patch the global master file layout container size metadata element at offset index position 4
-    quint32 headerSize = (bankoutFile.size()) - 8;
+    // Re-append preserved trailing chunks (e.g., HASH)
+    if (!trailingData.isEmpty()) {
+        bankoutFile.write(trailingData);
+    }
+
+    // Patch global RIFF size metadata at offset 0x04
+    quint32 headerSize = static_cast<quint32>(bankoutFile.size() - 8);
     bankoutFile.seek(4);
     bankoutFile.write(reinterpret_cast<const char*>(&headerSize), 4);
 
-    // Commit all cached system operations safely down to disk storage
     bankoutFile.flush();
     bankoutFile.close();
 
     return ErrorChecks::Success;
 }
 
-// Helper function to read bytes
 QByteArray RebuildWorker::readBytes(QDataStream &in, int size) {
     QByteArray buffer(size, 0);
     in.readRawData(buffer.data(), size);
