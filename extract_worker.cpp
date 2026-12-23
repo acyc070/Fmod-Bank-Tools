@@ -240,6 +240,7 @@ ErrorChecks ExtractWorker::processSubSounds(FMOD_SOUND *sound, QFileInfo bankFil
     }
 
     QStringList txtFileNames;
+    QStringList txtMetaEntries;
 
     for (int j = 0; j < numsubsounds; j++)
     {
@@ -416,18 +417,36 @@ ErrorChecks ExtractWorker::processSubSounds(FMOD_SOUND *sound, QFileInfo bankFil
 
         QString index = QString::number(j);
         txtFileNames << QString("%1.wav").arg(subsoundName);
+
+        // Save original duration in milliseconds for timeline patching during rebuild
+        quint32 bytesPerSec = static_cast<quint32>(ssamplerate) * schannels * bytesPerSample;
+        quint32 durationMs = (bytesPerSec > 0)
+            ? static_cast<quint32>((static_cast<quint64>(length) * 1000ULL) / bytesPerSec)
+            : 0;
+        txtMetaEntries << QString("%1.wav|%2").arg(subsoundName, QString::number(durationMs));
+
         emit updateConsole(QString("%1: (%2.wav) [Extracting]").arg(index, subsoundName));
 
         // Always release the sub sound handle at the iteration end
         FMOD_Sound_Release(sound_to_play);
     }
 
+    QString baseBankName = bankFileInfo.fileName().replace(".bank", "");
+
     // Save fsb track list to txt file
     writeFilenamesToFile(txtFileNames,
                          QString("%1%2[%3].txt")
                              .arg(wavPath,
-                                  bankFileInfo.fileName().replace(".bank", ""),
+                                  baseBankName,
                                   QString::number(fsbIndex)));
+
+    // Save track duration metadata for automatic timeline extension on rebuild
+    writeFilenamesToFile(txtMetaEntries,
+                         QString("%1%2[%3].meta")
+                             .arg(wavPath,
+                                  baseBankName,
+                                  QString::number(fsbIndex)));
+
     return ErrorChecks::Success;
 }
 
