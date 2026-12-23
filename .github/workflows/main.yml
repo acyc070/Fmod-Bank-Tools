@@ -27,17 +27,21 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Fix MSVC Library Names
+        shell: cmd
         run: |
           if exist lib\fmod64_vc.lib copy lib\fmod64_vc.lib lib\fmod64.lib
           if exist lib\fsbank64_vc.lib copy lib\fsbank64_vc.lib lib\fsbank64.lib
 
       - name: Configure with qmake
+        shell: cmd
         run: qmake Fmod_Bank_Tools.pro CONFIG+=release
 
       - name: Build with nmake
+        shell: cmd
         run: nmake
 
       - name: Package Application
+        shell: cmd
         run: |
           mkdir dist
           mkdir dist\bank
