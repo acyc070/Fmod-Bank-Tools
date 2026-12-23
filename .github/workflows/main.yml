@@ -34,7 +34,7 @@ jobs:
 
       - name: Configure with qmake
         shell: cmd
-        run: qmake Fmod_Bank_Tools.pro CONFIG+=release
+        run: qmake Fmod_Bank_Tools.pro CONFIG+=debug
 
       - name: Build with nmake
         shell: cmd
