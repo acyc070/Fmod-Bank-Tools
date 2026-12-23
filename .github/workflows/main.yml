@@ -26,6 +26,11 @@ jobs:
       - name: Setup MSVC Environment
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Fix MSVC Library Names
+        run: |
+          if exist lib\fmod64_vc.lib copy lib\fmod64_vc.lib lib\fmod64.lib
+          if exist lib\fsbank64_vc.lib copy lib\fsbank64_vc.lib lib\fsbank64.lib
+
       - name: Configure with qmake
         run: qmake Fmod_Bank_Tools.pro CONFIG+=release
 
@@ -35,9 +40,14 @@ jobs:
       - name: Package Application
         run: |
           mkdir dist
+          mkdir dist\bank
+          mkdir dist\wav
+          mkdir dist\fsb
+          mkdir dist\build
           copy release\Fmod_Bank_Tools.exe dist\
-          copy config.ini dist\
-          if exist lib\*.dll copy lib\*.dll dist\
+          if exist config.ini copy config.ini dist\
+          if exist FMOD_LICENSE.TXT copy FMOD_LICENSE.TXT dist\
+          for /r %%f in (*.dll) do copy "%%f" dist\
           windeployqt dist\Fmod_Bank_Tools.exe
 
       - name: Upload Build Artifact
