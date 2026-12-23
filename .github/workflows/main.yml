@@ -1,0 +1,47 @@
+name: Build Fmod Bank Tools
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2019_64'
+
+      - name: Setup MSVC Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure with qmake
+        run: qmake Fmod_Bank_Tools.pro CONFIG+=release
+
+      - name: Build with nmake
+        run: nmake
+
+      - name: Package Application
+        run: |
+          mkdir dist
+          copy release\Fmod_Bank_Tools.exe dist\
+          copy config.ini dist\
+          if exist lib\*.dll copy lib\*.dll dist\
+          windeployqt dist\Fmod_Bank_Tools.exe
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fmod-Bank-Tools-Windows
+          path: dist/
